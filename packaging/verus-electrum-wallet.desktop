@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Verus Electrum Wallet
+GenericName=Cryptocurrency Wallet
+Comment=Verus (VRSC) light wallet with private z-transactions through your own node
+Exec=verus-electrum-wallet %U
+Icon=verus-electrum-wallet
+Terminal=false
+Categories=Office;Finance;
+Keywords=Verus;VRSC;wallet;crypto;electrum;
+StartupWMClass=verus-electrum-wallet

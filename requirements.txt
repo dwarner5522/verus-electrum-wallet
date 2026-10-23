@@ -1,0 +1,5 @@
+PySide6>=6.6
+coincurve>=19
+mnemonic>=0.20
+qrcode>=7.4
+cryptography>=41
