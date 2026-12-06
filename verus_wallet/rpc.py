@@ -15,6 +15,10 @@ class RPCError(Exception):
     pass
 
 
+class RPCRefused(RPCError):
+    """verusd turned this computer away (HTTP 403): its IP address is not in rpcallowip."""
+
+
 class VerusRPC:
     def __init__(self, host: str, port: int, user: str, password: str,
                  use_ssl: bool = False, timeout: float = 60.0):
@@ -42,8 +46,10 @@ class VerusRPC:
                 if e.code == 401:
                     raise RPCError("RPC authentication failed (check rpcuser/rpcpassword)") from None
                 if e.code == 403:
-                    raise RPCError("verusd refused this computer's IP address: add it to rpcallowip in "
-                                   "VRSC.conf on the node and restart the Verus app") from None
+                    raise RPCRefused("verusd refused this computer's IP address. Add -rpcallowip=<its IP> to "
+                                     "VERUSD_EXTRA_ARGS in the Verus app's docker-compose.yml and restart the "
+                                     "app (Verus Node app updates replace that file, so re-add it after "
+                                     "each update)") from None
                 raise RPCError(f"HTTP {e.code}: {e.reason}") from None
         except urllib.error.URLError as e:
             raise RPCError(f"cannot reach verusd at {self.url}: {e.reason}") from None
@@ -168,13 +174,56 @@ class VerusMCP(VerusRPC):
             return text  # plain string results (addresses, txids, operation ids)
 
 
+class FallbackRPC(VerusRPC):
+    """Direct RPC that switches to the Umbrel MCP server while verusd refuses this computer.
+
+    Updates of the Verus Node app replace its docker-compose.yml, which drops a manually added
+    -rpcallowip, so direct RPC suddenly gets HTTP 403. Rather than losing private features until the
+    setting is restored, calls go through the MCP server (which runs on the Umbrel itself), and
+    direct RPC is retried every few minutes.
+    """
+
+    RETRY_DIRECT_SECONDS = 300
+
+    def __init__(self, direct: VerusRPC, mcp: VerusMCP):
+        self.direct = direct
+        self.mcp = mcp
+        self.url = direct.url
+        self._refused_at: float | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def using_fallback(self) -> bool:
+        return self._refused_at is not None
+
+    def call(self, method: str, *params):
+        with self._lock:
+            retry_direct = (self._refused_at is None
+                            or time.monotonic() - self._refused_at >= self.RETRY_DIRECT_SECONDS)
+        if retry_direct:
+            try:
+                result = self.direct.call(method, *params)
+            except RPCRefused:
+                with self._lock:
+                    self._refused_at = time.monotonic()
+            else:
+                with self._lock:
+                    self._refused_at = None
+                return result
+        return self.mcp.call(method, *params)
+
+
 def make_rpc(cfg) -> VerusRPC | None:
     """Build the RPC backend described by an RPCConfig, or None when private features are off."""
     if not cfg.enabled:
         return None
+    mcp = VerusMCP(cfg.mcp_url, cfg.mcp_token) if cfg.mcp_url and cfg.mcp_token else None
     if cfg.mode == "mcp":
-        return VerusMCP(cfg.mcp_url, cfg.mcp_token) if cfg.mcp_url and cfg.mcp_token else None
-    return VerusRPC(cfg.host, cfg.port, cfg.user, cfg.password, cfg.use_ssl) if cfg.user else None
+        return mcp
+    if not cfg.user:
+        return None
+    direct = VerusRPC(cfg.host, cfg.port, cfg.user, cfg.password, cfg.use_ssl)
+    return FallbackRPC(direct, mcp) if mcp else direct
 
 
 def memo_to_hex(memo: str) -> str:

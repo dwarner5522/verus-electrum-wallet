@@ -325,3 +325,43 @@ def test_timeout_does_not_resend(monkeypatch):
     srv.close()
     assert received.count("blockchain.scripthash.get_history") == 1
     assert not client.connected
+
+
+def test_rpc_falls_back_to_mcp_when_refused(monkeypatch):
+    """After a Verus Node app update drops -rpcallowip, private features keep working through MCP."""
+    from verus_wallet import rpc as rpc_mod
+
+    class Direct:
+        url = "http://node:27486/"
+        refused = True
+        calls = 0
+
+        def call(self, method, *params):
+            Direct.calls += 1
+            if Direct.refused:
+                raise rpc_mod.RPCRefused("403")
+            return "direct"
+
+    class MCP:
+        def call(self, method, *params):
+            return "mcp"
+
+    now = [1000.0]
+    monkeypatch.setattr(rpc_mod.time, "monotonic", lambda: now[0])
+    fb = rpc_mod.FallbackRPC(Direct(), MCP())
+    assert fb.call("getinfo") == "mcp" and fb.using_fallback
+    assert fb.call("getinfo") == "mcp" and Direct.calls == 1  # no direct retry yet
+    Direct.refused = False  # the user restored rpcallowip
+    now[0] += rpc_mod.FallbackRPC.RETRY_DIRECT_SECONDS
+    assert fb.call("getinfo") == "direct" and not fb.using_fallback
+
+
+def test_make_rpc_wraps_direct_with_fallback_only_when_mcp_is_configured():
+    from verus_wallet.rpc import FallbackRPC, VerusRPC, make_rpc
+    from verus_wallet.storage import RPCConfig
+
+    with_mcp = RPCConfig(enabled=True, mode="direct", user="u", password="p", mcp_url="http://x/mcp",
+                         mcp_token="t")
+    assert isinstance(make_rpc(with_mcp), FallbackRPC)
+    without = RPCConfig(enabled=True, mode="direct", user="u", password="p")
+    assert type(make_rpc(without)) is VerusRPC

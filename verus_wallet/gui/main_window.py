@@ -17,7 +17,7 @@ from .. import __version__
 from .. import constants as C
 from ..crypto import is_sapling_address, is_transparent_address
 from ..electrum import ElectrumClient
-from ..rpc import RPCError, VerusRPC, make_rpc, memo_from_hex, memo_to_hex
+from ..rpc import FallbackRPC, RPCError, VerusRPC, make_rpc, memo_from_hex, memo_to_hex
 from ..storage import AppConfig, RPCConfig
 from ..wallet import HistoryItem, Wallet, WalletError, WalletState, fmt_amount, parse_amount
 from . import theme
@@ -701,8 +701,16 @@ class MainWindow(QMainWindow):
         self._private_syncing = False
         self.private = data
         r = self.config.rpc
-        where = "via the Umbrel MCP server" if r.mode == "mcp" else f"at {r.host}:{r.port}"
-        self.rpc_label.setText(f"Private: verusd {where} · block {data['blocks']:,}")
+        short = None
+        if r.mode == "mcp":
+            where = "via the Umbrel MCP server"
+        elif isinstance(self.rpc, FallbackRPC) and self.rpc.using_fallback:
+            short = "via MCP (direct RPC refused)"
+            where = (f"via the Umbrel MCP server, because direct RPC at {r.host}:{r.port} is refused "
+                     "(a Verus Node app update probably reset -rpcallowip; see the README)")
+        else:
+            where = f"at {r.host}:{r.port}"
+        self.rpc_label.setText(f"Private: verusd {short or where} · block {data['blocks']:,}")
         self.priv_status.setText(f"Connected to verusd {where}. Private keys for z-addresses "
                                  f"are stored in the node's wallet. Back it up there.")
         self.st_shielded.set(_dec(data["private"]))
