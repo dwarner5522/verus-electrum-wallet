@@ -14,9 +14,9 @@ from pathlib import Path
 from mnemonic import Mnemonic
 
 from . import constants as C
-from .crypto import (BIP32Node, address_to_script, decode_wif, encode_wif,
+from .crypto import (BIP32Node, address_to_script, decode_wif, encode_wif, hash160,
                      is_transparent_address, p2pk_script, p2pkh_script, pubkey_from_secret,
-                     pubkey_to_address, script_hash, script_to_address, sha256)
+                     pubkey_to_address, script_hash, script_to_address, sha256, stakeguard_spenders)
 from .electrum import ElectrumClient, ElectrumError
 from .storage import load_encrypted, save_encrypted
 
@@ -76,10 +76,18 @@ class Utxo:
     height: int
     key: Key
     script: bytes
+    coinbase: bool = False     # a mining or staking reward; spendable once COINBASE_MATURITY deep
 
     @property
     def outpoint(self) -> tuple[str, int]:
         return self.txid, self.vout
+
+    @property
+    def is_stakeguard(self) -> bool:
+        return bool(stakeguard_spenders(self.script))
+
+    def mature(self, tip: int) -> bool:
+        return self.height > 0 and (not self.coinbase or tip - self.height + 1 >= C.COINBASE_MATURITY)
 
 
 @dataclass
@@ -98,6 +106,7 @@ class WalletState:
     tip_height: int = 0
     confirmed: int = 0
     unconfirmed: int = 0
+    immature: int = 0          # confirmed staking/mining rewards not yet COINBASE_MATURITY deep
     utxos: list[Utxo] = field(default_factory=list)
     history: list[HistoryItem] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
@@ -113,6 +122,10 @@ class Wallet:
         self.data.setdefault("change_count", C.CHANGE_GAP_LIMIT)
         self.data.setdefault("labels", {})
         self.data.setdefault("used", [])
+        # StakeGuard staking-reward outputs paid to our keys: script hex -> address. The Electrum server
+        # only finds them by their exact script, which differs for every stake, so they are learned
+        # (see _learn_stakeguard_*) and then followed like any other script.
+        self.data.setdefault("stakeguard", {})
         self.lock = threading.RLock()
         self.state = WalletState()
         self._tx_cache: dict[str, Transaction] = {}  # parsed on first use
@@ -336,30 +349,44 @@ class Wallet:
                 self.data["used"] = sorted(used | set(self.data["used"]))
                 self.save()
 
-            active = [k for k, h in histories.items() if h or k.address in self._oversized]
-            calls = []
-            for k in active:
-                for s in k.scripts:
-                    calls.append(("blockchain.scripthash.listunspent", [script_hash(s)]))
-            results = client.batch(calls)
-            utxos: list[Utxo] = []
-            i = 0
-            for k in active:
-                for s in k.scripts:
-                    res = results[i]
-                    i += 1
-                    if isinstance(res, Exception):
-                        raise res
-                    for u in res:
-                        utxos.append(Utxo(u["tx_hash"], u["tx_pos"], u["value"], u["height"], k, s))
-
-            # Merge history across all scripts, then fetch transactions we don't have yet.
-            tx_heights: dict[str, int] = {}
-            for h in histories.values():
-                for item in h:
-                    tx_heights[item["tx_hash"]] = item["height"]
-            self._fetch_transactions(client, list(tx_heights))
+            fetched = {s for k in histories for s in self._scripts(k)}  # what _discover looked up
+            if rpc is not None:
+                self._learn_stakeguard_from_node(rpc, sorted(used), notices)
+            # Merge history across all scripts and fetch transactions we don't have yet. Those can
+            # reveal StakeGuard rewards that were spent (as inputs of a consolidation), whose own
+            # history is then fetched too.
+            for _ in range(3):
+                new = [(k, s) for k in self.all_keys() for s in self._scripts(k) if s not in fetched]
+                if new:
+                    res = client.batch([("blockchain.scripthash.get_history", [script_hash(s)]) for _, s in new])
+                    for (k, s), r in zip(new, res):
+                        if isinstance(r, Exception):
+                            raise r
+                        histories[k] = histories.get(k, []) + r
+                        fetched.add(s)
+                tx_heights: dict[str, int] = {}
+                for h in histories.values():
+                    for item in h:
+                        tx_heights[item["tx_hash"]] = item["height"]
+                self._fetch_transactions(client, list(tx_heights))
+                if not self._learn_stakeguard_from_txs(tx_heights):
+                    break
             self._fetch_header_times(client, {h for h in tx_heights.values() if h > 0})
+
+            active = [k for k, h in histories.items() if h or k.address in self._oversized]
+            pairs = [(k, s) for k in active for s in self._scripts(k)]
+            results = client.batch([("blockchain.scripthash.listunspent", [script_hash(s)]) for _, s in pairs])
+            utxos: list[Utxo] = []
+            for (k, s), res in zip(pairs, results):
+                if isinstance(res, Exception):
+                    raise res
+                for u in res:
+                    utxos.append(Utxo(u["tx_hash"], u["tx_pos"], u["value"], u["height"], k, s))
+            # Rewards can't be spent until they mature, so note which coins are coinbase outputs.
+            self._download_txs(client, sorted({u.txid for u in utxos if not self._have_tx(u.txid)}))
+            for u in utxos:
+                tx = self._get_tx(u.txid)
+                u.coinbase = bool(tx and tx.inputs and tx.inputs[0].is_coinbase)
 
             # Drop locally-pending spends once the server's UTXO set no longer has them.
             server_outpoints = {u.outpoint for u in utxos}
@@ -370,6 +397,7 @@ class Wallet:
             state.utxos = utxos
             state.confirmed = sum(u.value for u in utxos if u.height > 0)
             state.unconfirmed = sum(u.value for u in utxos if u.height <= 0)
+            state.immature = sum(u.value for u in utxos if u.height > 0 and not u.mature(tip))
             state.history = self._build_history(tx_heights, tip)
             self.state = state
             if self._cache_dirty:
@@ -381,13 +409,13 @@ class Wallet:
         histories: dict[int, tuple[Key, list]] = {}
 
         def fetch(keys: list[Key]):
-            calls = [("blockchain.scripthash.get_history", [script_hash(s)])
-                     for k in keys for s in k.scripts]
-            res = client.batch(calls)
+            scripts = [self._scripts(k) for k in keys]
+            res = iter(client.batch([("blockchain.scripthash.get_history", [script_hash(s)])
+                                     for ss in scripts for s in ss]))
             too_large: list[Key] = []
-            for n, k in enumerate(keys):
+            for k, ss in zip(keys, scripts):
                 merged = []
-                for r in res[2 * n:2 * n + 2]:
+                for r in [next(res) for _ in ss]:
                     if isinstance(r, Exception):
                         if "too large" not in str(r):
                             raise r
@@ -399,7 +427,7 @@ class Wallet:
             # neighbours fail too. Retry those keys one request at a time to find the real culprit.
             for k in too_large:
                 merged = []
-                for s in k.scripts:
+                for s in self._scripts(k):
                     try:
                         merged.extend(client.call("blockchain.scripthash.get_history", script_hash(s)))
                     except ElectrumError as e:
@@ -448,6 +476,62 @@ class Wallet:
             notices.append(limit_note + f" Showing its last ~{days} days of transactions from verusd.")
         return [{"tx_hash": t, "height": h} for t, h in cache["txs"].items()]
 
+    # ------------------------------------------------------------------ StakeGuard rewards
+    def _scripts(self, k: Key) -> list[bytes]:
+        """Every script that pays key k: P2PKH, P2PK and the StakeGuard outputs learned for it."""
+        return k.scripts + [bytes.fromhex(s) for s, a in self.data["stakeguard"].items() if a == k.address]
+
+    def _stakeguard_owner(self, script: bytes) -> Key | None:
+        spenders = stakeguard_spenders(script)
+        if not spenders:
+            return None
+        for k in self.all_keys():
+            if k.pubkey in spenders or hash160(k.pubkey) in spenders:
+                return k
+        return None
+
+    def _learn_stakeguard(self, script: bytes) -> bool:
+        """Remember a StakeGuard output if one of our keys can spend it; True if it was new."""
+        if script.hex() in self.data["stakeguard"]:
+            return False
+        k = self._stakeguard_owner(script)
+        if k is None:
+            return False
+        self.data["stakeguard"][script.hex()] = k.address
+        self.save()
+        return True
+
+    def _learn_stakeguard_from_node(self, rpc, addresses: list[str], notices: list[str]) -> None:
+        """Unspent StakeGuard rewards, from verusd's address index (which lists them by address)."""
+        if not addresses:
+            return
+        try:
+            unspent = rpc.call("getaddressutxos", {"addresses": addresses})
+        except Exception as e:  # noqa: BLE001 - the rest of the wallet still syncs
+            notices.append(f"Could not check verusd for staking rewards held in StakeGuard outputs: {e}")
+            return
+        for u in unspent or []:
+            script = u.get("script", "")
+            if script.endswith("75") and "cc" in script:  # cheap pre-filter: ... OP_CC ... OP_DROP
+                self._learn_stakeguard(bytes.fromhex(script))
+
+    def _learn_stakeguard_from_txs(self, txids) -> bool:
+        """StakeGuard outputs of ours among known transactions and the outputs they spend."""
+        learned = False
+        for t in txids:
+            tx = self._get_tx(t)
+            if tx is None:
+                continue
+            outs = list(tx.outputs)
+            for i in tx.inputs:
+                prev = None if i.is_coinbase else self._get_tx(i.prev_txid)
+                if prev is not None and i.prev_index < len(prev.outputs):
+                    outs.append(prev.outputs[i.prev_index])
+            for o in outs:
+                if o.script[-1:] == b"\x75" and b"\xcc" in o.script:
+                    learned |= self._learn_stakeguard(o.script)
+        return learned
+
     def _fetch_transactions(self, client: ElectrumClient, txids: list[str]) -> None:
         self._download_txs(client, [t for t in txids if not self._have_tx(t)])
         # Fees are only shown for payments we sent, and computing one needs every input's previous
@@ -487,7 +571,7 @@ class Wallet:
                     self._cache_dirty = True
 
     def _build_history(self, tx_heights: dict[str, int], tip: int) -> list[HistoryItem]:
-        my_scripts = {s for k in self.all_keys() for s in k.scripts}
+        my_scripts = {s for k in self.all_keys() for s in self._scripts(k)}
         items = []
         for txid, height in tx_heights.items():
             tx = self._get_tx(txid)
@@ -518,6 +602,8 @@ class Wallet:
                 others = [script_to_address(o.script) for o in tx.outputs if o.script not in my_scripts]
                 others = [a for a in others if a]
                 counterparty = others[0] if others else ("shielded (z)" if tx.n_shielded_outputs else "self")
+            elif tx.inputs and tx.inputs[0].is_coinbase:
+                counterparty = "Staking or mining reward"
             else:
                 mine = [script_to_address(o.script) for o in tx.outputs if o.script in my_scripts]
                 counterparty = mine[0] if mine and mine[0] else ""
@@ -539,9 +625,12 @@ class Wallet:
             raise WalletError("invalid Verus R-address")
         dest_script = address_to_script(destination)
         with self.lock:
-            spendable = [u for u in self.state.utxos if u.height > 0
-                         and u.outpoint not in self._pending_spent]
+            spendable = self.spendable_utxos()
             if not spendable:
+                if self.state.immature:
+                    raise WalletError(f"no spendable funds yet: {fmt_amount(self.state.immature)} VRSC of staking "
+                                      f"rewards are still maturing ({C.COINBASE_MATURITY} blocks, about "
+                                      f"{C.COINBASE_MATURITY} minutes)")
                 raise WalletError("no confirmed funds available")
             spendable.sort(key=lambda u: u.value, reverse=True)
 
@@ -551,7 +640,8 @@ class Wallet:
             def fee_for(n_change: int) -> int:
                 if fee_override is not None:
                     return fee_override
-                probe = Transaction(inputs=[TxIn("00" * 32, 0, is_p2pk=_is_p2pk(u.script)) for u in selected],
+                probe = Transaction(inputs=[TxIn("00" * 32, 0, is_p2pk=_is_p2pk(u.script),
+                                                 is_stakeguard=u.is_stakeguard) for u in selected],
                                     outputs=[TxOut(0, dest_script)] + [TxOut(0, b"\x00" * 25)] * n_change)
                 return max(C.MIN_RELAY_FEE, -(-probe.estimated_size() * C.FEE_PER_KB // 1000))
 
@@ -587,10 +677,16 @@ class Wallet:
             for u in selected:
                 tx.inputs.append(TxIn(u.txid, u.vout, sequence=0xFFFFFFFF, value=u.value,
                                       script_code=u.script, secret=u.key.secret,
-                                      pubkey=u.key.pubkey, is_p2pk=_is_p2pk(u.script)))
+                                      pubkey=u.key.pubkey, is_p2pk=_is_p2pk(u.script),
+                                      is_stakeguard=u.is_stakeguard))
             tx.outputs = outputs
             tx.sign()
             return tx, fee
+
+    def spendable_utxos(self) -> list[Utxo]:
+        """Confirmed coins not being spent already; staking rewards only once they have matured."""
+        tip = self.state.tip_height
+        return [u for u in self.state.utxos if u.mature(tip) and u.outpoint not in self._pending_spent]
 
     def broadcast(self, client: ElectrumClient, tx: Transaction) -> str:
         try:

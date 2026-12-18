@@ -24,7 +24,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ```bash
 ./packaging/build_appimage.sh                     # builds dist/Verus_Electrum_Wallet-<version>-x86_64.AppImage
-./dist/Verus_Electrum_Wallet-0.2.1-x86_64.AppImage
+./dist/Verus_Electrum_Wallet-0.2.2-x86_64.AppImage
 ```
 
 The build freezes the wallet with PyInstaller (only the Qt modules it uses) and packs it with appimagetool,
@@ -77,6 +77,12 @@ wallet does **not** cover them.
 - Only confirmed coins are spent (Verus blocks are about 1 minute apart). Fee: 0.0001 VRSC minimum, 0.0001/kB.
 - Transactions are Sapling v4 with ZIP-243 signatures (branch `0x76b809bb`) and expiry = tip + 100.
 - Both P2PKH and P2PK (mining/staking reward) outputs of your keys are tracked and spendable.
+- Staking rewards paid into a **StakeGuard** smart output are counted and spendable too. The Electrum server
+  only finds those by their exact script, which is different for every stake, so the wallet learns them from
+  verusd (`getaddressutxos`) and from your past consolidations, then follows them through Electrum. Without
+  verusd RPC, unspent StakeGuard rewards are missing from the balance.
+- Staking and mining rewards can be spent once they are 100 blocks deep; until then the Send tab shows them as
+  maturing.
 - Sending to VerusID `i-` addresses isn't supported in light mode; use the identity's R-address.
 - Works with Verus v1.3 (VerusHash 2.3, December 2026). The switch changed only how blocks are hashed, which a
   light wallet doesn't check; transactions and signatures are unchanged (Sapling branch `0x76b809bb`).

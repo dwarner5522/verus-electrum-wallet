@@ -365,3 +365,55 @@ def test_make_rpc_wraps_direct_with_fallback_only_when_mcp_is_configured():
     assert isinstance(make_rpc(with_mcp), FallbackRPC)
     without = RPCConfig(enabled=True, mode="direct", user="u", password="p")
     assert type(make_rpc(without)) is VerusRPC
+
+
+# A real StakeGuard staking reward (block 4,367,170): 1-of-2 over the staker's key ID and the StakeGuard key.
+STAKEGUARD_SCRIPT = bytes.fromhex(
+    "3c0403000102146a21db2e84ccc323860f4570f83ea932f4e9514a2103166b7813a4855a88e9ef7340a692ef3c2decedfdc2c75"
+    "63ec79537e89667d935cc4c8c0403010101146a21db2e84ccc323860f4570f83ea932f4e9514a49018189c5428189b97c70d5ee"
+    "14ef9757970b54fb5f30ab733c3199387b653340557383803be0a1732c1cc0fa766fec5b1efb146174a592f580218d72105733"
+    "87a983c03400000000002704030101012103166b7813a4855a88e9ef7340a692ef3c2decedfdc2c7563ec79537e89667d93575")
+
+
+def test_stakeguard_script_recognised():
+    from verus_wallet.crypto import stakeguard_spenders
+    spenders = stakeguard_spenders(STAKEGUARD_SCRIPT)
+    assert bytes.fromhex("6a21db2e84ccc323860f4570f83ea932f4e9514a") in spenders  # RJxNGDdf…'s key ID
+    assert stakeguard_spenders(address_to_script("RJxNGDdfnonhQAqkLRhLKw8nXaFtr1jAjX")) == []
+    # The block's fee-pool output is a smart output too, but not StakeGuard.
+    fee_pool = bytes.fromhex("1a040300010114a23f82866c21819f55a1668ba7b9932e6d326b1ecc35040314010114a23f8286"
+                             "6c21819f55a1668ba7b9932e6d326b1e1a011af5b8015c64d39ab44c60ead8317f9f5a9b6c4c80f4a4680175")
+    assert stakeguard_spenders(fee_pool) == []
+
+
+def test_stakeguard_reward_is_spent_with_a_smart_signature(tmp_path):
+    """Same layout and signing hash as the CLI wallet's spend of a StakeGuard reward (tx e5f2372d…)."""
+    from coincurve import PublicKey
+    from coincurve.ecdsa import cdata_to_der, deserialize_compact
+    from verus_wallet.crypto import hash160
+    w = Wallet.create(tmp_path / "w.json", "password123", mnemonic=MNEMONIC)
+    k = w.receive_keys[0]
+    # The on-chain script with the staker's key ID swapped for this wallet's key.
+    script = STAKEGUARD_SCRIPT.replace(bytes.fromhex("6a21db2e84ccc323860f4570f83ea932f4e9514a"), hash160(k.pubkey))
+    assert w._learn_stakeguard(script) and script in w._scripts(k)
+    tip = 1000
+    reward = Utxo("ab" * 32, 0, 300_000_000, tip - C.COINBASE_MATURITY + 1, k, script, coinbase=True)
+    w.state.tip_height, w.state.utxos = tip, [reward]
+    tx, fee = w.build_transaction(w.receive_keys[1].address, 0, send_max=True)
+
+    body = tx.inputs[0].script_sig[2:]
+    assert tx.inputs[0].script_sig[:2] == bytes([0x4C, len(body)])
+    assert body[:5] == bytes([1, C.SIGHASH_ALL, 1, 1, 33]) and body[5:38] == k.pubkey and body[38] == 64
+    der = cdata_to_der(deserialize_compact(body[39:103]))
+    assert PublicKey(k.pubkey).verify(der, tx.sighash(0), hasher=None)
+    assert tx.outputs[0].value == 300_000_000 - fee
+
+
+def test_immature_rewards_are_not_spent(tmp_path):
+    w = Wallet.create(tmp_path / "w.json", "password123", mnemonic=MNEMONIC)
+    k = w.receive_keys[0]
+    tip = 1000
+    young = Utxo("cd" * 32, 0, 300_000_000, tip - 10, k, k.scripts[0], coinbase=True)
+    w.state.tip_height, w.state.utxos, w.state.immature = tip, [young], young.value
+    with pytest.raises(WalletError, match="still maturing"):
+        w.build_transaction(w.receive_keys[1].address, 0, send_max=True)

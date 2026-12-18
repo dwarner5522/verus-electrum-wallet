@@ -25,6 +25,8 @@ SAPLING_BRANCH_ID = 0x76B809BB
 TX_EXPIRY_DELTA = 100  # matches verusd default
 
 SIGHASH_ALL = 0x01
+# Coinbase outputs (mining and staking rewards) can be spent once they are this many blocks deep.
+COINBASE_MATURITY = 100
 
 # Fees (satoshis)
 MIN_RELAY_FEE = 10_000      # 0.0001 VRSC, the standard Verus fee

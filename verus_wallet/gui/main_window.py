@@ -894,7 +894,7 @@ class MainWindow(QMainWindow):
         if not deposit:
             error(self, "verusd is not connected; cannot get a deposit address.")
             return
-        avail = fmt_amount(sum(u.value for u in self.wallet.state.utxos if u.height > 0))
+        avail = fmt_amount(sum(u.value for u in self.wallet.spendable_utxos()))
         text, ok = QInputDialog.getText(
             self, "Deposit to node",
             f"Amount to move from your transparent wallet to your node's deposit address\n{deposit}\n\n"
@@ -1077,7 +1077,10 @@ class MainWindow(QMainWindow):
                                   "Double-click for details, right-click to copy or label.")
         self.hist_notice.setText("⚠ " + "\n⚠ ".join(state.notices))
         self.hist_notice.setVisible(bool(state.notices))
-        self.send_avail.setText(f"Available: {fmt_amount(state.confirmed)} VRSC confirmed"
+        spendable = sum(u.value for u in self.wallet.spendable_utxos())
+        self.send_avail.setText(f"Available: {fmt_amount(spendable)} VRSC"
+                                + (f", plus {fmt_amount(state.immature)} of staking rewards still maturing"
+                                   if state.immature else "")
                                 + (f", {fmt_amount(state.unconfirmed)} unconfirmed" if state.unconfirmed else ""))
         if self.recv_addr.text() != self.wallet.receive_address() and \
                 self.recv_addr.text() in self.wallet.data["used"]:

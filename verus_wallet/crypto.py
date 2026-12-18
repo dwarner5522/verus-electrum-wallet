@@ -11,6 +11,9 @@ from coincurve import PrivateKey, PublicKey
 from . import constants as C
 
 SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+OP_DROP = 0x75
+OP_CHECKCRYPTOCONDITION = 0xCC
+EVAL_STAKEGUARD = 1
 
 
 # --------------------------------------------------------------------------- hashes
@@ -198,6 +201,65 @@ def script_hash(script: bytes) -> str:
     return sha256(script)[::-1].hex()
 
 
+# --------------------------------------------------------------------------- Verus smart outputs
+
+def _read_push(script: bytes, pos: int) -> tuple[bytes | None, int]:
+    """The data pushed at script[pos] and the position after it; None if it is not a data push."""
+    if pos >= len(script):
+        return None, pos
+    op = script[pos]
+    if 0 < op < 0x4C:
+        start, n = pos + 1, op
+    elif op == 0x4C and pos + 1 < len(script):
+        start, n = pos + 2, script[pos + 1]
+    elif op == 0x4D and pos + 2 < len(script):
+        start, n = pos + 3, struct.unpack_from("<H", script, pos + 1)[0]
+    else:
+        return None, pos
+    if start + n > len(script):
+        return None, pos
+    return script[start:start + n], start + n
+
+
+def _pushes(data: bytes) -> list[bytes] | None:
+    out, pos = [], 0
+    while pos < len(data):
+        item, pos = _read_push(data, pos)
+        if item is None:
+            return None
+        out.append(item)
+    return out
+
+
+def stakeguard_spenders(script: bytes) -> list[bytes]:
+    """Who can spend a Verus StakeGuard output on their own: 20-byte key IDs or 33-byte public keys.
+
+    Verus pays some staking rewards into a StakeGuard smart output instead of P2PKH:
+        <master condition> OP_CHECKCRYPTOCONDITION <condition params> OP_DROP
+    whose master condition is 1-of-n over the staker's key and the StakeGuard key (which can claim the
+    reward only from a cheating staker). Returns [] for any other script.
+    """
+    if len(script) < 30 or script[-1] != OP_DROP:
+        return []
+    master, pos = _read_push(script, 0)
+    if master is None or pos >= len(script) or script[pos] != OP_CHECKCRYPTOCONDITION:
+        return []
+    params, pos = _read_push(script, pos + 1)
+    if params is None or pos != len(script) - 1:
+        return []
+    m_items, p_items = _pushes(master), _pushes(params)
+    if not m_items or not p_items:
+        return []
+    # Each part starts with [version, eval code, m, n]; version 3 is the current format.
+    m_hdr, p_hdr = m_items[0], p_items[0]
+    if len(m_hdr) != 4 or len(p_hdr) != 4 or m_hdr[0] != 3 or p_hdr[0] != 3:
+        return []
+    if p_hdr[1] != EVAL_STAKEGUARD or m_hdr[2] != 1:
+        return []
+    dests = m_items[1:1 + m_hdr[3]]
+    return [d for d in dests if len(d) in (20, 33)]
+
+
 # --------------------------------------------------------------------------- WIF
 
 def encode_wif(secret: bytes, compressed: bool = True) -> str:
@@ -222,6 +284,11 @@ def pubkey_from_secret(secret: bytes, compressed: bool = True) -> bytes:
 def sign_digest(secret: bytes, digest: bytes) -> bytes:
     """DER-encoded, low-S ECDSA signature over a 32-byte digest."""
     return PrivateKey(secret).sign(digest, hasher=None)
+
+
+def sign_digest_compact(secret: bytes, digest: bytes) -> bytes:
+    """64-byte r||s low-S ECDSA signature, the form Verus smart transaction signatures use."""
+    return PrivateKey(secret).sign_recoverable(digest, hasher=None)[:64]
 
 
 def verify_digest(pubkey: bytes, signature_der: bytes, digest: bytes) -> bool:

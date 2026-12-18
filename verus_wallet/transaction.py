@@ -8,7 +8,7 @@ import struct
 from dataclasses import dataclass, field
 
 from . import constants as C
-from .crypto import sha256d, sign_digest
+from .crypto import sha256d, sign_digest, sign_digest_compact
 
 
 # --------------------------------------------------------------------------- varint helpers
@@ -50,6 +50,13 @@ def push_data(data: bytes) -> bytes:
     return b"\x4d" + struct.pack("<H", n) + data
 
 
+def smart_signature(pubkey: bytes, compact_sig: bytes) -> bytes:
+    """Verus smart transaction signature (CSmartTransactionSignatures) for one secp256k1 key:
+    version 1, SIGHASH_ALL, one signature of type secp256k1, then the public key and r||s."""
+    return (bytes([1, C.SIGHASH_ALL, 1, 1, len(pubkey)]) + pubkey
+            + bytes([len(compact_sig)]) + compact_sig)
+
+
 # --------------------------------------------------------------------------- data classes
 
 @dataclass
@@ -64,6 +71,7 @@ class TxIn:
     secret: bytes | None = None
     pubkey: bytes | None = None
     is_p2pk: bool = False
+    is_stakeguard: bool = False   # Verus StakeGuard smart output (see crypto.stakeguard_spenders)
 
     @property
     def is_coinbase(self) -> bool:
@@ -227,12 +235,16 @@ class Transaction:
         for idx, txin in enumerate(self.inputs):
             if txin.secret is None or txin.pubkey is None:
                 raise ValueError(f"missing key for input {idx}")
+            if txin.is_stakeguard:
+                txin.script_sig = push_data(smart_signature(txin.pubkey, sign_digest_compact(
+                    txin.secret, self.sighash(idx))))
+                continue
             sig = sign_digest(txin.secret, self.sighash(idx)) + bytes([C.SIGHASH_ALL])
             txin.script_sig = push_data(sig) if txin.is_p2pk else push_data(sig) + push_data(txin.pubkey)
 
     def estimated_size(self) -> int:
-        # Each signed P2PKH input is about 148 bytes; P2PK inputs about 114.
+        # Each signed P2PKH input is about 148 bytes; P2PK inputs about 114; StakeGuard inputs 146.
         base = 4 + 4 + 3 + 3 + 4 + 4 + 8 + 3
-        ins = sum(114 if i.is_p2pk else 148 for i in self.inputs)
+        ins = sum(146 if i.is_stakeguard else 114 if i.is_p2pk else 148 for i in self.inputs)
         outs = sum(8 + 1 + len(o.script) for o in self.outputs)
         return base + ins + outs

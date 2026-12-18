@@ -53,6 +53,8 @@ class VerusRPC:
                 raise RPCError(f"HTTP {e.code}: {e.reason}") from None
         except urllib.error.URLError as e:
             raise RPCError(f"cannot reach verusd at {self.url}: {e.reason}") from None
+        except TimeoutError:
+            raise RPCError(f"verusd did not answer {method} within {self.timeout:.0f}s (it may be busy)") from None
         if payload.get("error"):
             err = payload["error"]
             raise RPCError(err.get("message", str(err)) if isinstance(err, dict) else str(err))
